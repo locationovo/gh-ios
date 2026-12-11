@@ -174,6 +174,9 @@ func (b *iosBrowser) Browse(url string) error {
 
 IO_PATTERN = re.compile(r'(\t*)io := &IOStreams\{\s*\n\s*In:\s+os\.Stdin,')
 
+SURVEY_ERASE_OLD = 'func (c *Cursor) EraseLine() { fmt.Fprint(c.Out, "\\r") } // GH_IOS_SURVEY_PATCHED'
+SURVEY_ERASE_NEW = 'func (c *Cursor) EraseLine() { fmt.Fprint(c.Out, "\\r"); for i := 0; i < 120; i++ { fmt.Fprint(c.Out, " ") }; fmt.Fprint(c.Out, "\\r") } // GH_IOS_SURVEY_PATCHED'
+
 
 def patch_main(path):
     src = path.read_text()
@@ -259,6 +262,26 @@ def patch_build_version(src, version):
     print(f"  [ok]   build version -> {version}")
 
 
+def patch_clipboard(src):
+    """iOS has no pbcopy/pbpaste. Rewrite literals to "true" so clipboard
+    calls become no-ops instead of exec failures."""
+    hits = 0
+    for f in src.rglob("*.go"):
+        if f.name.endswith("_test.go"):
+            continue
+        try:
+            t = f.read_text()
+        except (UnicodeDecodeError, OSError):
+            continue
+        t2 = t.replace('"pbcopy"', '"true"').replace('"pbpaste"', '"true"')
+        if t2 != t:
+            f.write_text(t2)
+            hits += 1
+            print(f"  [ok]   clipboard no-op: {f}")
+    if hits == 0:
+        print("  [warn] no pbcopy/pbpaste references found")
+
+
 def patch_survey(src):
     mod = "github.com/AlecAivazis/survey/v2"
     subprocess.run(["go", "mod", "download", mod], cwd=src, check=True,
@@ -273,9 +296,17 @@ def patch_survey(src):
     except OSError:
         pass
     text = cursor.read_text()
+
+    # Upgrade the old short EraseLine to the clear-line version.
+    if SURVEY_ERASE_OLD in text:
+        cursor.write_text(text.replace(SURVEY_ERASE_OLD, SURVEY_ERASE_NEW))
+        print(f"  [ok]   survey EraseLine upgraded: {cursor}")
+        return
+
     if "GH_IOS_SURVEY_PATCHED" in text:
         print(f"  [skip] {cursor}")
         return
+
     text = re.sub(
         r'func \(c \*Cursor\) Hide\(\) \{[^}]*\}',
         lambda m: 'func (c *Cursor) Hide() { /* GH_IOS_SURVEY_PATCHED */ }',
@@ -286,7 +317,7 @@ def patch_survey(src):
         text, count=1, flags=re.DOTALL)
     text = re.sub(
         r'func \(c \*Cursor\) EraseLine\(\) \{[^}]*\}',
-        lambda m: 'func (c *Cursor) EraseLine() { fmt.Fprint(c.Out, "\\r") } // GH_IOS_SURVEY_PATCHED',
+        lambda m: SURVEY_ERASE_NEW,
         text, count=1, flags=re.DOTALL)
     cursor.write_text(text)
     print(f"  [ok]   survey: {cursor}")
@@ -308,6 +339,7 @@ def main():
     patch_browser(src)
     patch_version_url(src)
     patch_build_version(src, args.version)
+    patch_clipboard(src)
     here = Path(__file__).resolve().parent
     shutil.copy(here / "filter.go", src / "pkg/iostreams/cursor_filter.go")
     print(f"  [ok]   {src / 'pkg/iostreams/cursor_filter.go'}")
