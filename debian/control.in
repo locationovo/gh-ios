@@ -1,0 +1,11 @@
+Package: gh
+Name: gh
+Version: @VERSION@
+Architecture: iphoneos-arm64
+Description: GitHub CLI for jailbroken iOS (NOT for production use)
+Maintainer: locationovo
+Author: locationovo
+Section: Utilities
+Homepage: https://github.com/locationovo/gh-ios
+Depends: firmware (>= 14.0)
+Recommends: git

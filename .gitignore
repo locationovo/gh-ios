@@ -1,0 +1,9 @@
+dist/
+build/
+upstream/
+pkg/
+*.deb
+*.patch
+*.tar.gz
+__pycache__/
+*.pyc

@@ -1,0 +1,136 @@
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'cli/cli tag (e.g. v2.63.2)'
+        required: true
+      build_number:
+        description: 'Build number'
+        required: true
+        default: '1'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT="${GITHUB_SHA:0:7}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            UPSTREAM="${{ inputs.upstream_tag }}"
+            BUILD="${{ inputs.build_number }}"
+            RELEASE_TAG="gh-${UPSTREAM}-${SHORT}-${BUILD}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            REST="${TAG#gh-}"
+            UPSTREAM="${REST%-*}"
+            BUILD="${REST##*-}"
+            RELEASE_TAG="${TAG}"
+          fi
+          UPSTREAM_NOV="${UPSTREAM#v}"
+          DEB_VERSION="${UPSTREAM_NOV}-${SHORT}-${BUILD}"
+          echo "upstream=${UPSTREAM}"        >> "$GITHUB_OUTPUT"
+          echo "deb_version=${DEB_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: upstream=${UPSTREAM} deb=${DEB_VERSION}"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
+      - name: Install tools
+        run: brew install ldid dpkg
+
+      - name: Clone upstream
+        run: |
+          git clone --depth 1 --branch "${{ steps.ver.outputs.upstream }}" \
+            https://github.com/cli/cli.git upstream
+
+      - name: Apply patches
+        run: |
+          python3 scripts/patch.py --src upstream \
+            --version "${{ steps.ver.outputs.deb_version }}"
+
+      - name: Fetch CA bundle
+        run: curl -fsSL https://curl.se/ca/cacert.pem -o cacert.pem
+
+      - name: Build
+        working-directory: upstream
+        run: |
+          mkdir -p ../build
+          export CGO_ENABLED=1 GOOS=ios GOARCH=arm64 GOARM64=v8.0
+          export CC=$(xcrun --sdk iphoneos --find clang)
+          export CGO_CFLAGS="-isysroot $(xcrun --sdk iphoneos --show-sdk-path) -arch arm64 -miphoneos-version-min=14.0"
+          export CGO_LDFLAGS="-isysroot $(xcrun --sdk iphoneos --show-sdk-path) -arch arm64 -miphoneos-version-min=14.0"
+          go build -trimpath -buildvcs=false -ldflags="-s -w" -o ../build/gh ./cmd/gh
+
+      - name: Verify binary
+        run: |
+          file build/gh
+          otool -hv build/gh | head -3
+
+      - name: Sign
+        run: |
+          file build/gh
+          chmod +w build/gh
+          ldid -Sentitlements.plist build/gh
+          ldid -e build/gh | head -30
+
+      - name: Package deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.deb_version }}"
+          rm -rf pkg dist
+          mkdir -p pkg/DEBIAN pkg/var/jb/usr/bin pkg/var/jb/usr/share/doc/gh pkg/var/jb/usr/share/gh-ios dist
+          cp build/gh pkg/var/jb/usr/bin/gh
+          chmod 0755 pkg/var/jb/usr/bin/gh
+          sed "s/@VERSION@/${VERSION}/" debian/control.in > pkg/DEBIAN/control
+          chmod 0644 pkg/DEBIAN/control
+          cp LICENSE pkg/var/jb/usr/share/doc/gh/copyright
+          cp cacert.pem pkg/var/jb/usr/share/gh-ios/cacert.pem
+          dpkg-deb --build --root-owner-group pkg \
+            "dist/gh_${VERSION}_iphoneos-arm64.deb"
+
+      - name: Prepare traceable source
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.deb_version }}"
+          tar --exclude=.git -czf "dist/gh-ios-${VERSION}-patched-src.tar.gz" upstream
+          ( cd upstream && git add -A && git diff --cached > "../dist/gh-ios-${VERSION}.patch" )
+
+      - name: Upload release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.release_tag }}
+          name: gh-ios ${{ steps.ver.outputs.release_tag }}
+          body: |
+            gh-ios build for jailbroken iOS.
+
+            - Upstream: `${{ steps.ver.outputs.upstream }}`
+            - Deb version: `${{ steps.ver.outputs.deb_version }}`
+            - Recipe commit: `${{ github.sha }}`
+
+            **NOT for production use.**
+
+            Patched source tarball and unified diff are attached for
+            traceability and MIT compliance. GitHub CLI itself is MIT
+            licensed, Copyright (c) GitHub, Inc.
+          files: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/*.patch
